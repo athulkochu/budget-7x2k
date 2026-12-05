@@ -130,6 +130,7 @@
   .callout b { font-size: 1.1rem; }
   .safe { background: var(--good-soft); }
   .safe.warn { background: var(--bad-soft); }
+  .safe.caution { background: var(--warn-soft); }
   .extras { background: var(--warn-soft); }
   .callout .hint { margin-top: 4px; }
   .backupbar { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; padding: 13px 16px; border-radius: 18px; background: var(--warn-soft); border: 1px solid var(--warn); font-size: .9rem; }
@@ -479,7 +480,16 @@ function dialog({ title, message = '', fields = [], ok = 'OK', danger = false, o
     const done = v => { $('modal').hidden = true; $('modalForm').onsubmit = null; $('mCancel').onclick = null; document.removeEventListener('keydown', onKey); resolve(v); };
     const onKey = e => { if (e.key === 'Escape') done(null); };
     document.addEventListener('keydown', onKey);
-    $('modalForm').onsubmit = e => { e.preventDefault(); const vals = fields.map((_, i) => $('mf' + i).value); if (onOk) onOk(vals); done(vals); };
+    let busy = false;
+    $('modalForm').onsubmit = async e => {
+      e.preventDefault(); if (busy) return; busy = true;
+      const vals = fields.map((_, i) => $('mf' + i).value);
+      let keepOpen = false;
+      try { keepOpen = onOk ? (await onOk(vals)) === false : false; }   // onOk returning false keeps the dialog open
+      catch (err) { keepOpen = true; toast('Something went wrong. Please try again.'); }
+      busy = false;
+      if (!keepOpen) done(vals);
+    };
     $('mCancel').onclick = () => done(null);
   });
 }
@@ -523,7 +533,8 @@ state.loans.forEach(l => {   // loans saved before auto-EMI existed
 });
 
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} };
-const fmt = n => (n < 0 ? '-' : '') + state.currency + Math.round(Math.abs(n)).toLocaleString(state.currency === '₹' ? 'en-IN' : undefined);
+const r2 = n => Math.round(n * 100) / 100;   // loan balances are kept to 2 decimals so tiny float errors never add a phantom payment
+const fmt = n => { const r = Math.round(n); return (r < 0 ? '-' : '') + state.currency + Math.abs(r).toLocaleString(state.currency === '₹' ? 'en-IN' : undefined); };
 
 // one month's record, brought up to the current shape (also handles older saved data)
 function normalize(m) {
@@ -577,20 +588,20 @@ function syncLoans() {
     while (ym <= upTo && l.left > 0) {
       const amt = Math.min(l.emi, l.left);
       ensureMonth(ym).entries.push({ desc: 'EMI: ' + l.name, amount: amt, cat: 'emi', loanId: l.id, auto: true });
-      l.left -= amt;
+      l.left = r2(l.left - amt);
       ym = shiftMonth(ym, 1);
     }
     if (!l.lastSynced || upTo > l.lastSynced) l.lastSynced = upTo;
   });
   save();
 }
-const balanceNow = l => l.left + Object.keys(state.data).filter(k => k > nowMonth())
-  .reduce((s, k) => s + state.data[k].entries.filter(e => e.loanId === l.id).reduce((a, e) => a + e.amount, 0), 0);
+const balanceNow = l => r2(l.left + Object.keys(state.data).filter(k => k > nowMonth())
+  .reduce((s, k) => s + state.data[k].entries.filter(e => e.loanId === l.id).reduce((a, e) => a + e.amount, 0), 0));
 // take back a loan's automatic EMIs for months that have not happened yet (used when the loan is edited)
 function dropFutureEmis(l) {
   Object.keys(state.data).filter(k => k > nowMonth()).forEach(k => {
     state.data[k].entries = state.data[k].entries.filter(e => {
-      if (e.loanId === l.id && e.auto) { l.left += e.amount; return false; }
+      if (e.loanId === l.id && e.auto) { l.left = r2(l.left + e.amount); return false; }
       return true;
     });
   });
@@ -604,6 +615,18 @@ function calc(m) {
   const saved = m.entries.filter(e => e.cat === 'savings').reduce((s, e) => s + e.amount, 0);   // money kept, not spent
   const expense = m.entries.reduce((s, e) => s + e.amount, 0) - saved;
   return { gross, tax, pan, income, expense, saved, left: income - expense - saved };
+}
+
+// The plan: what is committed (bills, EMIs, savings) and what is still free.
+// Savings count as the larger of your goal and what you have actually saved.
+function planOf(m, c) {
+  const sum = list => list.reduce((t, e) => t + e.amount, 0);
+  const isBill = e => e.recurId && e.cat !== 'savings';
+  const billsAmt = sum(m.entries.filter(isBill)), emiAmt = sum(m.entries.filter(e => e.cat === 'emi')), goal = m.saveGoal || 0;
+  const reserve = Math.max(goal, c.saved);
+  const freePlan = c.income - billsAmt - emiAmt - reserve;
+  const otherSpent = sum(m.entries.filter(e => !isBill(e) && e.cat !== 'emi' && e.cat !== 'savings'));
+  return { billsAmt, emiAmt, goal, reserve, freePlan, otherSpent, stillFree: freePlan - otherSpent };
 }
 
 let editIndex = -1;   // entry being edited, or -1
@@ -633,14 +656,15 @@ function render() {
   $('sExpense').textContent = fmt(c.expense);
   $('sSaved').textContent = fmt(c.saved);
   $('sLeft').textContent = fmt(c.left);
-  $('hero').classList.toggle('neg', c.left < 0);
-  $('heroLabel').textContent = c.left < 0 ? 'Over budget in' : 'Left in';
+  const over = Math.round(c.left) < 0;
+  $('hero').classList.toggle('neg', over);
+  $('heroLabel').textContent = over ? 'Over budget in' : 'Left in';
   const pct = v => c.income > 0 ? Math.max(0, Math.min(100, v / c.income * 100)) : 0;
   $('meterSpent').style.width = pct(c.expense) + '%';
   $('meterSaved').style.width = pct(c.expense + c.saved) + '%';
   $('nextMonth').disabled = state.current >= shiftMonth(nowMonth(), MAX_AHEAD);
   $('overviewNote').textContent = c.income <= 0 ? 'Enter your hourly rate and days worked to see your income.'
-    : c.left < 0 ? 'You have spent more than this month\'s income.'
+    : over ? 'You have spent more than this month\'s income.'
     : `Spent ${Math.round(c.expense / c.income * 100)}% of this month's income` + (c.saved > 0 ? `, saved ${Math.round(c.saved / c.income * 100)}%.` : '.');
 
   // extras = spending that was not required (type Want)
@@ -648,15 +672,17 @@ function render() {
   eb.hidden = extras <= 0;
   eb.innerHTML = `Extras this month (not required): <b>${fmt(extras)}</b>` + (c.income > 0 ? ` · ${Math.round(extras / c.income * 100)}% of income` : '');
 
+  const { billsAmt, emiAmt, goal, reserve, freePlan, otherSpent, stillFree } = planOf(m, c);
+
   // safe to spend per day (current month only)
   const now = new Date(), box = $('safeBox');
   if (state.current === nowMonth() && c.income > 0) {
     const daysLeft = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() - now.getDate() + 1;
     box.hidden = false;
-    box.className = 'callout safe' + (c.left <= 0 ? ' warn' : '');
-    box.innerHTML = c.left > 0
-      ? `Safe to spend: <b>${fmt(c.left / daysLeft)}</b> per day for the next ${daysLeft} day${daysLeft === 1 ? '' : 's'}<div class="hint">Based on what is left after all bills and EMIs, and the days worked you have entered so far.</div>`
-      : `Nothing left to spend this month. Cut wants first.`;
+    box.className = 'callout safe' + (stillFree < 1 ? (c.left >= 1 ? ' caution' : ' warn') : '');
+    box.innerHTML = stillFree >= 1
+      ? `Safe to spend: <b>${fmt(stillFree / daysLeft)}</b> per day for the next ${daysLeft} day${daysLeft === 1 ? '' : 's'}<div class="hint">What is left after all bills, EMIs and your savings goal, spread over the days left. It uses the days worked you have entered so far.</div>`
+      : (c.left >= 1 ? `Everything that is left is set aside for your savings goal.` : `Nothing left to spend this month. Cut wants first.`);
   } else box.hidden = true;
 
   // quick-add buttons
@@ -671,14 +697,9 @@ function render() {
 
   // plan this month: the sum, written out
   const sum = list => list.reduce((t, e) => t + e.amount, 0);
-  const isBill = e => e.recurId && e.cat !== 'savings';
-  const billsAmt = sum(m.entries.filter(isBill)), emiAmt = sum(m.entries.filter(e => e.cat === 'emi')), goal = m.saveGoal || 0;
-  const freePlan = c.income - billsAmt - emiAmt - goal;
-  const otherSpent = sum(m.entries.filter(e => !isBill(e) && e.cat !== 'emi' && e.cat !== 'savings'));
-  const stillFree = freePlan - otherSpent;
   const eqRow = (op, label, val, go) => `<button class="eq-row" data-goto="${go}"><span class="op">${op}</span><span>${label}</span><span class="val">${val}</span></button>`;
   $('planEq').innerHTML = eqRow('', 'Income (take-home)', fmt(c.income), 'income') + eqRow('−', 'Fixed bills', fmt(billsAmt), 'bills')
-    + eqRow('−', 'EMIs', fmt(emiAmt), 'bills') + eqRow('−', 'Savings goal', fmt(goal), 'goal')
+    + eqRow('−', 'EMIs', fmt(emiAmt), 'bills') + eqRow('−', c.saved > goal ? 'Saved so far (above your goal)' : 'Savings goal', fmt(reserve), 'goal')
     + `<div class="eq-row eq-total"><span class="op">=</span><span>Free to spend</span><span class="val ${freePlan < 0 ? 'bad' : ''}">${fmt(freePlan)}</span></div><div class="eq-gap"></div>`
     + eqRow('−', 'Spent on other things so far', fmt(otherSpent), 'spend')
     + `<div class="eq-row eq-total"><span class="op">=</span><span>Still free</span><span class="val ${stillFree < 0 ? 'bad' : 'good'}">${fmt(stillFree)}</span></div>`;
@@ -737,8 +758,8 @@ function render() {
   const paidIn = id => m.entries.filter(e => e.loanId === id).reduce((s, e) => s + e.amount, 0);
   const V = state.current, isNow = V === nowMonth();
   // balance at the end of the viewed month = stored balance + what is paid in later months
-  const leftAt = l => l.left + Object.keys(state.data).filter(k => k > V)
-    .reduce((s, k) => s + state.data[k].entries.filter(e => e.loanId === l.id).reduce((a, e) => a + e.amount, 0), 0);
+  const leftAt = l => r2(l.left + Object.keys(state.data).filter(k => k > V)
+    .reduce((s, k) => s + state.data[k].entries.filter(e => e.loanId === l.id).reduce((a, e) => a + e.amount, 0), 0));
   // show a loan if it already existed and is not cleared; one finished THIS month shows once as completed
   const shown = state.loans.map(l => ({ l, left: leftAt(l), paid: paidIn(l.id) }))
     .filter(x => V >= (x.l.created || V) && (x.left > 0 || x.paid > 0));
@@ -799,9 +820,23 @@ function addEntry() {
   const desc = $('desc').value.trim(), amount = +$('amount').value;
   if (!desc || !(amount > 0)) { toast('Enter what it is for and an amount above 0.'); return; }
   const entry = { desc, amount, cat: $('cat').value }, list = mdata().entries, editing = editIndex >= 0 && list[editIndex];
-  if (editing) list[editIndex] = entry; else list.push(entry);
-  resetForm(); save(); render(); $('desc').focus();
-  toast(editing ? 'Changes saved' : `Added ${desc}, ${fmt(amount)}`);
+  if (editing) {
+    const old = list[editIndex];   // an auto-added fixed expense stays a fixed expense after its amount is edited
+    if (old.recurId) { entry.recurId = old.recurId; if (old.auto) entry.auto = true; }
+    list[editIndex] = entry;
+    resetForm(); save(); render(); $('desc').focus(); toast('Changes saved');
+  } else {
+    resetForm(); addUndoable(entry, `Added ${desc}, ${fmt(amount)}`); $('desc').focus();
+  }
+}
+// adds an entry to the month on screen, with an Undo that removes exactly that entry
+function addUndoable(entry, msg) {
+  const ym = state.current;
+  mdata().entries.push(entry); save(); render();
+  toast(msg, { label: 'Undo', fn: () => {
+    const arr = ensureMonth(ym).entries, i = arr.indexOf(entry);
+    if (i >= 0) { arr.splice(i, 1); save(); render(); }
+  } });
 }
 $('add').addEventListener('click', addEntry);
 $('cancelEdit').addEventListener('click', () => { resetForm(); render(); });
@@ -819,13 +854,13 @@ $('list').addEventListener('click', e => {
     const i = +btn.dataset.del, en = entries[i], ym = state.current;
     if (en.loanId) {   // deleting an EMI payment puts the money back on that loan
       const l = state.loans.find(x => x.id === en.loanId);
-      if (l) l.left += en.amount;
+      if (l) l.left = r2(l.left + en.amount);
     }
     if (i === editIndex) resetForm(); else if (i < editIndex) editIndex--;
     entries.splice(i, 1); save(); render();
     toast(`Deleted ${en.desc}`, { label: 'Undo', fn: () => {
       const arr = ensureMonth(ym).entries; arr.splice(Math.min(i, arr.length), 0, en);
-      if (en.loanId) { const l = state.loans.find(x => x.id === en.loanId); if (l) l.left = Math.max(0, l.left - en.amount); }
+      if (en.loanId) { const l = state.loans.find(x => x.id === en.loanId); if (l) l.left = r2(Math.max(0, l.left - en.amount)); }
       save(); render();
     } });
   }
@@ -839,8 +874,7 @@ $('extraBtn').addEventListener('click', async () => {
   const amount = +r[0];
   if (!(amount > 0)) { toast('Enter an amount above 0.'); return; }
   const note = r[1].trim();
-  mdata().entries.push({ desc: note || 'Extra spending', amount, cat: 'wants' });
-  save(); render(); toast(`Added ${fmt(amount)}`);
+  addUndoable({ desc: note || 'Extra spending', amount, cat: 'wants' }, `Added ${fmt(amount)}`);
 });
 
 // ---- quick add ----
@@ -861,7 +895,7 @@ $('quick').addEventListener('click', async e => {
       const qi = state.quick.indexOf(q); state.quick = state.quick.filter(x => x.id !== q.id); save(); render();
       toast(`Removed ${q.name}`, { label: 'Undo', fn: () => { state.quick.splice(Math.min(qi, state.quick.length), 0, q); save(); render(); } });
     }
-    else { mdata().entries.push({ desc: q.name, amount: q.amount, cat: q.cat }); save(); render(); toast(`Added ${q.name} ${fmt(q.amount)}`); }
+    else addUndoable({ desc: q.name, amount: q.amount, cat: q.cat }, `Added ${q.name} ${fmt(q.amount)}`);
   }
 });
 
@@ -915,7 +949,7 @@ $('loans').addEventListener('click', async e => {
     const amt = Math.min(+r[0], bal);
     if (!(amt > 0)) { toast('Enter an amount above 0.'); return; }
     dropFutureEmis(l);   // months ahead are recalculated from the lower balance
-    l.left -= amt;
+    l.left = r2(l.left - amt);
     mdata().entries.push({ desc: 'Extra payment: ' + l.name, amount: amt, cat: 'emi', loanId: l.id });
     syncLoans(); render(); toast(`Extra payment ${fmt(amt)} added`);
   } else if (btn.dataset.ledit) {
@@ -925,7 +959,7 @@ $('loans').addEventListener('click', async e => {
     if (!r) return;
     if (!(+r[0] >= 0) || !(+r[1] > 0)) { toast('Enter valid numbers.'); return; }
     dropFutureEmis(l);   // future EMIs are recalculated from the new numbers
-    l.left = +r[0]; l.emi = +r[1]; if (l.left > l.start) l.start = l.left;
+    l.left = r2(+r[0]); l.emi = +r[1]; if (l.left > l.start) l.start = l.left;
     syncLoans(); render();
   } else if (btn.dataset.ldel) {
     const l = find(btn.dataset.ldel);
@@ -942,7 +976,8 @@ $('loans').addEventListener('click', async e => {
 const MAX_AHEAD = 24;
 $('month').max = shiftMonth(nowMonth(), MAX_AHEAD);
 function goMonth(v) {
-  if (!v) return;
+  if (!v) { render(); return; }   // the field was cleared: put the current month back
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(v)) { toast('Pick a month, for example 2026-12.'); render(); return; }
   if (v > shiftMonth(nowMonth(), MAX_AHEAD)) { v = shiftMonth(nowMonth(), MAX_AHEAD); toast(`You can look up to ${MAX_AHEAD} months ahead.`); }
   resetForm(); state.current = v; syncLoans(); render();
 }
@@ -988,10 +1023,14 @@ function openExport() {
   const code = encodeBackup();
   dialog({ title: 'Your data', message: 'Tap Copy, then paste it into a message to yourself and keep it. Use "Paste data" on any device to load it.',
     fields: [{ label: 'Backup text', type: 'textarea', value: code, readonly: true }], ok: 'Copy',
-    onOk: () => {
+    onOk: async () => {
+      let copied = false;
+      try { const ta = $('mf0'); ta.focus(); ta.select(); ta.setSelectionRange(0, ta.value.length); copied = document.execCommand('copy'); } catch (e) {}
+      if (!copied && navigator.clipboard) { try { await navigator.clipboard.writeText(code); copied = true; } catch (e) {} }
+      if (!copied) { toast('Could not copy. Touch and hold the text, choose Select all, then Copy.'); return false; }
       state.lastBackup = Date.now(); save(); render();
-      const fallback = () => { const ta = $('mf0'); ta.select(); try { document.execCommand('copy'); toast('Copied.'); } catch (e) { toast('Select the text and copy it.'); } };
-      try { navigator.clipboard.writeText(code).then(() => toast('Copied. Keep it somewhere safe.'), fallback); } catch (e) { fallback(); }
+      toast('Copied. Keep it somewhere safe.');
+      return true;
     } });
 }
 $('exportBtn').addEventListener('click', openExport);
@@ -1046,6 +1085,23 @@ $('reset').addEventListener('click', async () => {
     editIndex = -1; quickEdit = false; save(); render();
   }
 });
+
+// A phone can keep the page open for days: when the calendar month changes, move on to it and add its EMIs and bills.
+let seenMonth = nowMonth();
+function checkMonth() {
+  const n = nowMonth();
+  if (n === seenMonth) return;
+  const wasCurrent = state.current === seenMonth;
+  seenMonth = n;
+  if (wasCurrent) { resetForm(); state.current = n; }
+  $('month').max = shiftMonth(n, MAX_AHEAD);
+  syncLoans(); render();
+  toast(`A new month has started: ${monthName(n)}`);
+}
+document.addEventListener('visibilitychange', checkMonth);
+window.addEventListener('focus', checkMonth);
+window.addEventListener('pageshow', checkMonth);
+setInterval(checkMonth, 60000);
 
 syncLoans();
 render();
